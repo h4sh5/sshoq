@@ -1437,6 +1437,12 @@ func ServerMain() int {
 		"that will be stored at the paths indicated by the -cert and -key args (they must not already exist)")
 	certPath := flag.String("cert", "./cert.pem", "the filename of the server certificate (or fullchain)")
 	keyPath := flag.String("key", "./priv.key", "the filename of the certificate private key")
+	keyPkcs11 := flag.String("key-pkcs11", "", "use a private key held on a PKCS#11 token, typically a non-exportable key in a TPM 2.0 "+
+		"through tpm2-pkcs11, instead of the -key file: the private key then never touches the filesystem. The value is a PKCS#11 URI "+
+		"naming the key, e.g. pkcs11:object=sshoq-server-key;type=private or pkcs11:id=%01%02;pin-source=env:SSHOQ_PKCS11_PIN. The "+
+		"certificate stays a file (-cert). This requires a binary built with -tags pkcs11 (make GO_TAGS=pkcs11).")
+	pkcs11Module := flag.String("pkcs11-module", "", "path to the PKCS#11 module shared library to use with -key-pkcs11, e.g. "+
+		"/usr/lib/tpm2_pkcs11.so (the default tries the usual tpm2-pkcs11 and p11-kit install locations, or the SSHOQ_PKCS11_MODULE variable)")
 	var autogenCertificates autogenCertificates
 	flag.Var(&autogenCertificates, "generate-public-cert", "Automatically produce and use a valid public certificate using"+
 		"Let's Encrypt for the provided domain name. The flag can be used several times to generate several certificates."+
@@ -1517,10 +1523,23 @@ func ServerMain() int {
 	certPathExists := fileExists(*certPath)
 	keyPathExists := fileExists(*keyPath)
 
+	// with -key-pkcs11, there is no private key file to look for: the key lives
+	// on the token and only the certificate is a file
+	if *keyPkcs11 != "" {
+		if err := validatePkcs11KeyOptions(*certPath, certPathExists, *generateSelfSignedCert); err != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", err)
+			return -1
+		}
+		if keyPathExists {
+			log.Warn().Msgf("Warning: the \"%s\" key file exists but -key-pkcs11 was given: the key on the token is used, the file is ignored\n", *keyPath)
+		}
+	}
+	keyAvailable := keyPathExists || *keyPkcs11 != ""
+
 	// handle bad case where one of the cert or key path is valid but not the other
-	badCertificatesConf := (certPathExists && !keyPathExists) ||
-		(!certPathExists && keyPathExists) ||
-		(!certPathExists && !keyPathExists && !*generateSelfSignedCert && len(autogenCertificates) == 0) // no certificate available whatsoever
+	badCertificatesConf := (certPathExists && !keyAvailable) ||
+		(!certPathExists && keyAvailable) ||
+		(!certPathExists && !keyAvailable && !*generateSelfSignedCert && len(autogenCertificates) == 0) // no certificate available whatsoever
 
 	if badCertificatesConf {
 		if !certPathExists {
@@ -1616,7 +1635,22 @@ func ServerMain() int {
 		fmt.Fprintln(os.Stderr, "Successfully generated public certificates")
 	}
 
-	if certPathExists && keyPathExists {
+	if *keyPkcs11 != "" {
+		// the private key never leaves the token: the certificate file is paired
+		// with a crypto.Signer that sends the handshake digests to the chip
+		signer, err := newPKCS11Signer(*pkcs11Module, *keyPkcs11)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Could not use the -key-pkcs11 private key: %s\n", err)
+			return -1
+		}
+		certificate, err := tlsCertificateWithSigner(*certPath, signer)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Could not use -cert with -key-pkcs11: %s\n", err)
+			return -1
+		}
+		tlsConfig.Certificates = append(tlsConfig.Certificates, certificate)
+		log.Info().Msgf("using the private key held on the PKCS#11 token for %s", *keyPkcs11)
+	} else if certPathExists && keyPathExists {
 		certificate, err := tls.LoadX509KeyPair(*certPath, *keyPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Could not load -cert and -key pair: %s\n", err)

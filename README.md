@@ -110,6 +110,37 @@ If you have existing certificates and keys, you can run the server as follows to
 
     sudo sshoq-server -cert /path/to/cert/or/fullchain -key /path/to/cert/private/key -url-path /secret-sshoq-server
 
+#### Keeping the private key in a TPM 2.0 (`-key-pkcs11`)
+
+The private key does not have to be a file: with `-key-pkcs11`, the server signs its
+TLS handshakes with a key held on a PKCS#11 token, typically a non-exportable key in a
+TPM 2.0 through [tpm2-pkcs11](https://github.com/tpm2-software/tpm2-pkcs11). The
+certificate stays a file (`-cert`), and the default `-key` file behaviour is unchanged
+when `-key-pkcs11` is absent:
+
+    sudo sshoq-server -cert /path/to/cert.pem -key-pkcs11 "pkcs11:object=sshoq-server-key;type=private;pin-source=env:SSHOQ_PKCS11_PIN" -url-path /secret-sshoq-server
+
+The argument is a [RFC 7512 PKCS#11 URI](https://www.rfc-editor.org/rfc/rfc7512) naming
+the key by its `object` label and/or `id`, optionally selecting the token with
+`slot-description`/`slot-manufacturer`/`slot-model`/`slot-serial`. The token PIN comes
+from `pin-value=` in the URI, or better `pin-source=env:NAME` (a `file:PATH` is accepted
+too); never put secrets in a command line visible to every process. The optional
+`-pkcs11-module` flag (or the `SSHOQ_PKCS11_MODULE` variable) points at the PKCS#11
+library; without it the usual tpm2-pkcs11 install locations are tried, on both Linux
+(distro package paths) and macOS (Homebrew paths).
+
+This requires a binary built with the `pkcs11` build tag, which links the PKCS#11
+library dynamically and needs cgo:
+
+    make GO_TAGS=pkcs11 build
+
+Supported keys: RSA (PKCS#1 v1.5 and PSS) and ECDSA on P-256/P-384/P-521, plus Ed25519
+on tokens that expose it. On macOS, `brew install tpm2-pkcs11` provides the token side;
+the server binary itself only needs the tag, so the ordinary Homebrew-style cgo toolchain
+is enough. A token-backed key changes nothing for the clients: the server still announces
+its host hash from the certificate file, and the signature of each handshake is produced
+inside the chip.
+
 Whichever certificate it uses, a server announces its **host hash** when it starts, both on its
 terminal and in its log file:
 
