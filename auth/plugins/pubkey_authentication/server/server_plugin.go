@@ -11,6 +11,7 @@ import (
 	"github.com/h4sh5/sshoq/auth"
 	"github.com/h4sh5/sshoq/auth/plugins"
 	"github.com/h4sh5/sshoq/server_auth"
+	"github.com/h4sh5/sshoq/util"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/ssh"
 )
@@ -28,6 +29,14 @@ func init() {
 type PubkeyJWTIdentityVerifier struct {
 	username string
 	pubkey   crypto.PublicKey
+	// application is the string a security-key identity is scoped to ("ssh:"
+	// for the keys ssh-agent reports); it is part of every block the chip
+	// signs, so a security-key verifier needs it (see util/sk_jwt.go). isSK
+	// marks exactly which identities may use the sk-* token algs: a plain
+	// identity must not accept a security-key token and the other way round,
+	// or a caller could pick whichever digest rule happens to fit.
+	application string
+	isSK        bool
 	// options holds the authorized_keys options of the identity line this verifier was
 	// built from (command=, from=, restrict, no-pty, ...), nil when it had none. They are
 	// part of the authorisation the file asks for, so they must be enforced, not skipped.
@@ -53,7 +62,15 @@ func (v *PubkeyJWTIdentityVerifier) Verify(request *http.Request, base64Conversa
 			log.Debug().Msgf("token method: %s, pubkey = %T %+v", unvalidatedToken.Method.Alg(), v.pubkey, v.pubkey)
 			switch unvalidatedToken.Method.Alg() {
 			case "RS256", "EdDSA", "ES256":
+				if v.isSK {
+					return nil, fmt.Errorf("identity is a security key, whose signatures cover its user-presence and counter fields: a plain %s token cannot be checked against it", unvalidatedToken.Method.Alg())
+				}
 				return v.pubkey, nil
+			case util.AlgSKECDSA256, util.AlgSKEd25519:
+				if !v.isSK {
+					return nil, fmt.Errorf("a security-key token needs a security-key identity, not a plain key")
+				}
+				return util.SKVerifyKey{Pub: v.pubkey, Application: v.application}, nil
 			}
 			return nil, fmt.Errorf("unsupported signature algorithm '%s' for %T", unvalidatedToken.Method.Alg(), v)
 		},
@@ -62,7 +79,7 @@ func (v *PubkeyJWTIdentityVerifier) Verify(request *http.Request, base64Conversa
 		jwt.WithIssuedAt(),
 		jwt.WithAudience("unused"),
 		jwt.WithLeeway(60*time.Second),
-		jwt.WithValidMethods([]string{"RS256", "EdDSA", "ES256"}))
+		jwt.WithValidMethods([]string{"RS256", "EdDSA", "ES256", util.AlgSKECDSA256, util.AlgSKEd25519}))
 	if err != nil || !token.Valid {
 		log.Error().Msgf("invalid private key token: %s", err)
 		return false
@@ -117,11 +134,40 @@ func PubkeyAuthPlugin(username string, identityStr string) (auth.RequestIdentity
 	switch pubkey.Type() {
 	case "ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519":
 		log.Debug().Msgf("parsing %s identity", pubkey.Type())
-		cryptoPublicKey := pubkey.(ssh.CryptoPublicKey)
+		cryptoPublicKey, ok := pubkey.(ssh.CryptoPublicKey)
+		if !ok {
+			return nil, fmt.Errorf("the %s identity does not carry a usable crypto public key", pubkey.Type())
+		}
 		return &PubkeyJWTIdentityVerifier{
 			pubkey:   cryptoPublicKey.CryptoPublicKey(),
 			username: username,
 			options:  identityOptions,
+		}, nil
+
+	// Security keys: FIDO tokens and the Apple Secure Enclave (whose keys
+	// macOS installs as sk-ecdsa-sha2-nistp256 through
+	// /usr/lib/ssh-keychain.dylib). They sign a block bundling the message
+	// with their application string, user-presence flags and counter, so the
+	// verifier keeps the bare cryptographic half (what CryptoPublicKey
+	// returns) *and* the application string, and only accepts the sshoq sk-*
+	// token algorithms, which carry the flags and the counter inside the JWS
+	// signature (see util/sk_jwt.go).
+	case "sk-ecdsa-sha2-nistp256@openssh.com", "sk-ssh-ed25519@openssh.com":
+		log.Debug().Msgf("parsing %s identity", pubkey.Type())
+		cryptoPublicKey, ok := pubkey.(ssh.CryptoPublicKey)
+		if !ok {
+			return nil, fmt.Errorf("the %s identity does not carry a usable crypto public key", pubkey.Type())
+		}
+		application, err := util.SKApplication(pubkey)
+		if err != nil {
+			return nil, err
+		}
+		return &PubkeyJWTIdentityVerifier{
+			pubkey:      cryptoPublicKey.CryptoPublicKey(),
+			application: application,
+			isSK:        true,
+			username:    username,
+			options:     identityOptions,
 		}, nil
 
 	default:

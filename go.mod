@@ -7,6 +7,7 @@ require (
 	github.com/go-jose/go-jose/v3 v3.0.1
 	github.com/golang-jwt/jwt/v5 v5.2.2
 	github.com/kevinburke/ssh_config v1.2.0
+	github.com/miekg/pkcs11 v1.1.1
 	github.com/onsi/ginkgo/v2 v2.13.0
 	github.com/onsi/gomega v1.29.0
 	github.com/quic-go/quic-go v0.40.1-0.20240102075208-1083d1fb8f98

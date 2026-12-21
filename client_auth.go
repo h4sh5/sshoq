@@ -223,6 +223,20 @@ func (m *agentSigningMethod) Sign(signingString string, key interface{}) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	// the agent answers in SSH wire format; the JWT wants the JWS form, which
+	// differs for ECDSA (fixed-width R||S instead of MPI(r)||MPI(s)) and RSA
+	// (unsigned big-endian padded to the modulus instead of an MPI). Ed25519,
+	// plain or security-key, is already raw in both worlds.
+	switch m.Key.Type() {
+	case "ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp256@openssh.com":
+		return util.SSHECDSASignatureToJWS(signature.Blob)
+	case "ssh-rsa":
+		modulusSize, err := util.SSHRSASignatureSize(m.Key)
+		if err != nil {
+			return nil, err
+		}
+		return util.SSHRSASignatureToJWS(signature.Blob, modulusSize)
+	}
 	return signature.Blob, nil
 }
 
@@ -230,8 +244,14 @@ func (m *agentSigningMethod) Alg() string {
 	switch m.Key.Type() {
 	case "ssh-rsa":
 		return "RS256"
-	case "ssh-ed25519":
+	case "ssh-ed25519", "sk-ssh-ed25519@openssh.com":
+		// security keys (FIDO tokens, the Apple Secure Enclave through
+		// /usr/lib/ssh-keychain.dylib): the user-presence fields the agent
+		// trails are not carried by the JWT, user presence being enforced by
+		// the hardware when the signature is made
 		return "EdDSA"
+	case "ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp256@openssh.com":
+		return "ES256"
 	}
 	return ""
 }

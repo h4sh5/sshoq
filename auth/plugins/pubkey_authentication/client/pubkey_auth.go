@@ -87,6 +87,20 @@ type agentSigningMethod struct {
 	agent agent.ExtendedAgent
 	key   ssh.PublicKey
 	alg   string
+	// toJWS rewrites the signature blob the agent returns into the form the
+	// JWT (JWS) format expects. Ed25519 needs none: the SSH blob is already
+	// the raw 64-byte signature. ECDSA arrives as MPI(r)||MPI(s) and RSA as a
+	// single MPI, while JWS wants fixed-width R||S and an unsigned
+	// big-endian integer, so those two are converted (see ssh_sig_to_jws.go).
+	toJWS func(blob []byte) ([]byte, error)
+	// sk marks a security-key type (Secure Enclave, FIDO). Those keys do not
+	// sign the JWT string but a block carrying their user-presence flags and
+	// counter (see util/sk_jwt.go), and the agent hands those five bytes in
+	// ssh.Signature.Rest next to the signature. They must travel inside the
+	// JWS, or no server can rebuild the block the chip signed; the tokens
+	// therefore use the sshoq sk-* algorithms, whose signature field is
+	// core||flags||counter.
+	sk bool
 }
 
 func NewAgentSigningMethod(agent agent.ExtendedAgent, key ssh.PublicKey) (*agentSigningMethod, error) {
@@ -96,11 +110,31 @@ func NewAgentSigningMethod(agent agent.ExtendedAgent, key ssh.PublicKey) (*agent
 	}
 	switch key.Type() {
 	case "ssh-rsa":
+		modulusSize, err := util.SSHRSASignatureSize(key)
+		if err != nil {
+			return nil, err
+		}
 		ret.alg = "RS256"
+		ret.toJWS = func(blob []byte) ([]byte, error) { return util.SSHRSASignatureToJWS(blob, modulusSize) }
 	case "ssh-ed25519":
 		ret.alg = "EdDSA"
+	case "sk-ssh-ed25519@openssh.com":
+		// Security-key ed25519 (FIDO tokens): the chip signs a block
+		// bundling the JWT with the key's application string, user-presence
+		// flags and signature counter, so the JWS carries those fields and
+		// the server rebuilds the block (see util/sk_jwt.go).
+		ret.alg = util.AlgSKEd25519
+		ret.sk = true
+	case "ecdsa-sha2-nistp256":
+		ret.alg = "ES256"
+		ret.toJWS = util.SSHECDSASignatureToJWS
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		// the Apple Secure Enclave's key type on macOS: P-256, but signed
+		// the security-key way like sk-ed25519 above
+		ret.alg = util.AlgSKECDSA256
+		ret.sk = true
 	default:
-		return nil, fmt.Errorf("unsupported key type for agent signing method")
+		return nil, fmt.Errorf("unsupported key type %s for agent signing method", key.Type())
 	}
 	return ret, nil
 }
@@ -118,7 +152,41 @@ func (m *agentSigningMethod) Sign(signingString string, key interface{}) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	return signature.Blob, nil
+	if m.sk {
+		return skJWS(signature)
+	}
+	if m.toJWS == nil {
+		return signature.Blob, nil
+	}
+	return m.toJWS(signature.Blob)
+}
+
+// skJWS builds the security-key JWS signature: the raw signature core
+// (R||S fixed-width for P-256, the 64 bytes for ed25519) followed by the five
+// authenticator bytes the agent reports next to it. OpenSSH puts the flags
+// byte and the counter in ssh.Signature.Rest; variants that leave them on the
+// blob tail are accepted too.
+func skJWS(signature *ssh.Signature) ([]byte, error) {
+	var core, rest []byte
+	var err error
+	switch signature.Format {
+	case "sk-ssh-ed25519@openssh.com":
+		core, rest, err = util.SSHSKEd25519SignatureSplit(signature.Blob)
+	default:
+		core, rest, err = util.SSHECDSASignatureToJWSSplit(signature.Blob)
+	}
+	if err != nil {
+		return nil, err
+	}
+	trailer := signature.Rest
+	if len(rest) > 0 {
+		trailer = append(rest, trailer...)
+	}
+	if len(trailer) != util.SKTrailerLen {
+		return nil, fmt.Errorf("security-key signature must come with its %d-byte user-presence and counter fields, got %d",
+			util.SKTrailerLen, len(trailer))
+	}
+	return append(core, trailer...), nil
 }
 
 func (m *agentSigningMethod) Alg() string {

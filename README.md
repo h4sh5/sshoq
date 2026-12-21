@@ -110,6 +110,78 @@ If you have existing certificates and keys, you can run the server as follows to
 
     sudo sshoq-server -cert /path/to/cert/or/fullchain -key /path/to/cert/private/key -url-path /secret-sshoq-server
 
+#### Keeping the private key in a TPM 2.0 (`-key-pkcs11`)
+
+The private key does not have to be a file: with `-key-pkcs11`, the server signs its
+TLS handshakes with a key held on a PKCS#11 token, typically a non-exportable key in a
+TPM 2.0 through [tpm2-pkcs11](https://github.com/tpm2-software/tpm2-pkcs11). The
+certificate stays a file (`-cert`), and the default `-key` file behaviour is unchanged
+when `-key-pkcs11` is absent:
+
+    sudo sshoq-server -cert /path/to/cert.pem -key-pkcs11 "pkcs11:object=sshoq-server-key;type=private;pin-source=env:SSHOQ_PKCS11_PIN" -url-path /secret-sshoq-server
+
+The argument is a [RFC 7512 PKCS#11 URI](https://www.rfc-editor.org/rfc/rfc7512) naming
+the key by its `object` label and/or `id`, optionally selecting the token with
+`slot-description`/`slot-manufacturer`/`slot-model`/`slot-serial`. The token PIN comes
+from `pin-value=` in the URI, or better `pin-source=env:NAME` (a `file:PATH` is accepted
+too); never put secrets in a command line visible to every process. The optional
+`-pkcs11-module` flag (or the `SSHOQ_PKCS11_MODULE` variable) points at the PKCS#11
+library; without it the usual tpm2-pkcs11 install locations are tried, on both Linux
+(distro package paths) and macOS (Homebrew paths).
+
+This requires a binary built with the `pkcs11` build tag, which links the PKCS#11
+library dynamically and needs cgo:
+
+    make GO_TAGS=pkcs11 build
+
+Supported keys: RSA (PKCS#1 v1.5 and PSS) and ECDSA on P-256/P-384/P-521, plus Ed25519
+on tokens that expose it. A token-backed key changes nothing for the clients: the
+server still announces its host hash from the certificate file, and the signature of
+each handshake is produced inside the chip.
+
+**Step by step on Linux**, from the bare TPM to a running server:
+
+    # 1. packages (rpm distros: tpm2-tss tpm2-tools tpm2-pkcs11)
+    sudo apt install tpm2-tools tpm2-pkcs11 libtss2-tcti-device0
+
+    # 2. one-time initialisation of the TPM and of the tpm2-pkcs11 database,
+    #    as the user that will run the server; the default TCTI is /dev/tpmrm0
+    tpm2_startup -c
+    tpm2_ptool init
+    tpm2_ptool addtoken --pid=1 --label=sshoq --sopin=SOPIN --userpin=USERPIN
+
+    # 3. the signing key itself, never to leave the chip
+    tpm2_ptool addkey --label=sshoq --userpin=USERPIN --algorithm=ecc256 --id=01
+
+    # 4. find the PKCS#11 URI of the new key (the object= name it was given)
+    p11tool --provider=/usr/lib/tpm2_pkcs11.so --list-privkeys USERPIN
+
+    # 5. a certificate for it, signed by your CA (or self-signed): OpenSSL 3 with
+    #    the PKCS#11 provider asks the token itself to sign the CSR
+    openssl req -new -provider pkcs11 \
+        -key "pkcs11:object=key_1;id=%01" \
+        -subj "/CN=my-server.example.org" -addext "subjectAltName=DNS:my-server.example.org" \
+        -out sshoq.csr
+    #    then sign sshoq.csr with your CA, or with the -generate-selfsigned-cert
+    #    alternative made outside of sshoq, and keep the result as the -cert file
+
+    # 6. run the server: the key stays in the TPM, only the certificate is read
+    make GO_TAGS=pkcs11 build
+    SSHOQ_PKCS11_PIN=USERPIN bin/sshoq-server -cert /path/to/cert.pem \
+        -key-pkcs11 "pkcs11:object=key_1;id=%01;type=private;pin-source=env:SSHOQ_PKCS11_PIN" \
+        -url-path /secret-sshoq-server
+
+If the machine runs a systemd service, pass the PIN in the unit's `Environment=`, or
+with `pin-source=file:` pointing at a file readable only by the server user.
+
+**On macOS**: the Apple T2/Apple Silicon TPM is not exposed to user space, so a
+macOS `sshoq-server` can only use a TPM through `brew install tpm2-pkcs11` with an
+external USB/SPI TPM 2.0. The macOS hardware key that is always present is the
+Secure Enclave, which is the client login path described
+[below](#logging-in-with-a-hardware-backed-key); the server's `-key-pkcs11` flag and
+the same PKCS#11 library paths work on it all the same once a token exists (build
+with `GO_TAGS=pkcs11`, cgo toolchain included).
+
 Whichever certificate it uses, a server announces its **host hash** when it starts, both on its
 terminal and in its log file:
 
@@ -214,6 +286,82 @@ Biggest difference is that the **URL path has to match between the client and th
 You can connect to your SSHOQ server at my-server.example.org listening on `/my-secret-path` using the private key located in `~/.ssh/id_rsa` with the following command:
 
       sshoq -i ~/.ssh/id_rsa username@my-server.example.org/my-secret-path
+
+### Logging in with a hardware-backed key
+
+The client can authenticate with a key that never leaves a chip, the same idea as the
+server's [-key-pkcs11](#keeping-the-private-key-in-a-tpm-20-key-pkcs11) but for login
+identities: your key is a non-exportable object in hardware, the SSH agent holds the
+token handle, and the sshoq client signs the login challenge through the agent, over
+the usual `SSH_AUTH_SOCK`. No sshoq binary needs rebuilding for this, in either case:
+the PKCS#11 or security-key plumbing lives in `ssh-add` and the agent, and sshoq
+understands the keys the agent then advertises (`sk-ecdsa`, `sk-ed25519`,
+`ecdsa-sha2-nistp256` and `ssh-rsa`).
+
+Use an **ECDSA P-256** or **RSA** key: the login tokens are JWTs, and the SSHOQ
+authentication protocol signs them with `ES256` or `RS256` (security keys with
+the `sk-ES256`/`sk-EdDSA` variants noted below) - EC P-384/P-521 keys are
+refused at login rather than silently downgraded.
+
+**macOS - Secure Enclave.** macOS builds SSH keys in the Secure Enclave through
+CryptoTokenKit and hands them to the agent as `sk-ecdsa-sha2-nistp256@openssh.com`:
+
+    # 1. create the non-exportable key in the Secure Enclave (Touch ID on every use)
+    sc_auth create-ctk-identity -l ssh -k p-256-ne -t bio
+
+    # 2. load it into the SSH agent through Apple's keychain provider
+    ssh-add -K -S /usr/lib/ssh-keychain.dylib
+
+    # 3. install the public key the agent now lists, as for any SSH key
+    ssh user@my-server.example.org "mkdir -p ~/.ssh && echo '$(ssh-add -L)' >> ~/.ssh/authorized_keys"
+
+    # 4. log in: the sshoq client finds the sk-ecdsa key through SSH_AUTH_SOCK
+    sshoq username@my-server.example.org/my-secret-path
+
+The signature is made inside the Secure Enclave when the Touch ID prompt is accepted;
+neither sshoq nor anything else running as you can export or replay the key itself.
+FIDO security keys, which arrive in the agent under the same `sk-ecdsa`/`sk-ed25519`
+types, work the same way. (macOS 26 stock OpenSSH: `ssh-keygen -K` with
+`SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib` downloads the key pair to files instead -
+and note `-k`, lowercase, is unrelated: that is key revocation lists.)
+
+A word on the wire format, because it bites on upgrades: a security key does not
+sign the login token itself. Like OpenSSH, the chip signs a block that bundles the
+token with the key's application string (`ssh:`) plus its user-presence flags and
+signature counter, and those five bytes come back from the agent next to the
+signature. sshoq carries them inside the signature field, under its own JWT
+algorithms `sk-ES256` and `sk-EdDSA`, so the server can rebuild the block the chip
+actually signed - a plain-`ES256` check of the same bytes always fails
+(`token signature is invalid: crypto/ecdsa: verification error` in the server log,
+against the *correct* key). Both client and server must therefore know these
+algorithms: update both sides before testing an `sk-*` identity, and note that
+`sk-*` identities only accept the security-key algs and plain identities only the
+plain ones, so a token cannot negotiate its way onto the wrong kind of key.
+
+**Linux - TPM 2.0.** With [tpm2-pkcs11](https://github.com/tpm2-software/tpm2-pkcs11)
+the TPM speaks PKCS#11, and `ssh-add -s` puts a token's keys into the agent:
+
+    # 1. packages (rpm distros: tpm2-tss tpm2-tools tpm2-pkcs11)
+    sudo apt install tpm2-tools tpm2-pkcs11
+
+    # 2. one-time: initialise the TPM and the tpm2-pkcs11 database (see the
+    #    server section above for the same steps in more detail)
+    tpm2_startup -c && tpm2_ptool init
+    tpm2_ptool addtoken --pid=1 --label=login --sopin=SOPIN --userpin=USERPIN
+    tpm2_ptool addkey --label=login --userpin=USERPIN --algorithm=ecc256 --id=01
+
+    # 3. load the token's keys into the running ssh-agent (asks for USERPIN)
+    ssh-add -s /usr/lib/tpm2_pkcs11.so
+    ssh-add -L    # the ecdsa-sha2-nistp256 public key of the token
+
+    # 4. install that public key on the server, then log in
+    ssh-add -L | ssh user@my-server.example.org "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+    sshoq username@my-server.example.org/my-secret-path
+
+A distribution configured with p11-kit can skip the module path: `ssh-add -s` against
+`/usr/lib/.../pkcs11/p11-kit-client.so` sees every registered token, TPM included.
+Unlike a TPM-held TLS host key, nothing about the server changes: the public key lands
+in `authorized_keys` exactly like a software key's.
 
 ### Custom config directory
 
