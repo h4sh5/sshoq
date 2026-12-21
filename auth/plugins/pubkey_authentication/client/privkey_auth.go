@@ -126,10 +126,20 @@ func (m *PrivkeyFileAuthMethod) PrepareRequestForAuth(request *http.Request, ssh
 	fmt.Fprintf(os.Stderr, "Trying private key: %s\n", m.Filename())
 	var jwtBearerKey any
 	jwtBearerKey, signingMethod, err := m.getCryptoMaterial()
-	// could not identify without passphrase, try agent authentication by using the key's public key
-	if passphraseErr, ok := err.(*ssh.PassphraseMissingError); ok {
+	// the key file did not yield signing material: the public key may be
+	// contained in the private key file, or in the matching .pub file, and the
+	// agent may hold the key. This is the path both for passphrase-protected
+	// keys and for keys whose secret is not a file at all, such as the Apple
+	// Secure Enclave keys downloaded with `ssh-keygen -K` through
+	// /usr/lib/ssh-keychain.dylib: those files are mere token references only
+	// the agent (which ssh-add -K -S populated) can sign with
+	if err != nil {
 		// the pubkey may be contained in the privkey file
-		pubkey := passphraseErr.PublicKey
+		passphraseErr, isPassphrase := err.(*ssh.PassphraseMissingError)
+		var pubkey ssh.PublicKey
+		if isPassphrase {
+			pubkey = passphraseErr.PublicKey
+		}
 		if pubkey == nil {
 			// if it is not the case, try to find a .pub equivalent, like OpenSSH does
 			pubkeyBytes, err := os.ReadFile(fmt.Sprintf("%s.pub", m.Filename()))
@@ -162,6 +172,12 @@ func (m *PrivkeyFileAuthMethod) PrepareRequestForAuth(request *http.Request, ssh
 				}
 			}
 		}
+		if !isPassphrase {
+			// nothing can sign with it: no agent holds the key, and it is not
+			// something a passphrase could unlock either
+			log.Warn().Msgf("Could not load private key: %s", err)
+			return err
+		}
 
 		// key not handled by agent, let's try to decrypt it ourselves
 		fmt.Printf("passphrase for private key stored in %s:", m.Filename())
@@ -179,9 +195,6 @@ func (m *PrivkeyFileAuthMethod) PrepareRequestForAuth(request *http.Request, ssh
 			log.Error().Msgf("could not load private key: %s", err)
 			return err
 		}
-	} else if err != nil {
-		log.Warn().Msgf("Could not load private key: %s", err)
-		return err
 	}
 
 	if signingMethod == nil || jwtBearerKey == nil {

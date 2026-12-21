@@ -246,6 +246,32 @@ You can connect to your SSHOQ server at my-server.example.org listening on `/my-
 
       sshoq -i ~/.ssh/id_rsa username@my-server.example.org/my-secret-path
 
+### Logging in with a Secure Enclave key (macOS)
+The client can authenticate with a key that never leaves hardware. macOS creates
+Secure Enclave SSH keys through CryptoTokenKit, and hands them to the SSH agent as
+`sk-ecdsa-sha2-nistp256@openssh.com` keys, which both the SSHOQ client and server
+understand (see [keeping the server key in a TPM](#keeping-the-private-key-in-a-tpm-20-key-pkcs11)
+for the hardware-key story on the server side):
+
+    # 1. create the non-exportable key in the Secure Enclave (Touch ID on every use)
+    sc_auth create-ctk-identity -l ssh -k p-256-ne -t bio
+
+    # 2. load it into the SSH agent through Apple's keychain provider
+    ssh-add -K -S /usr/lib/ssh-keychain.dylib
+
+    # 3. install the public key the agent now lists, as for any SSH key
+    ssh user@my-server.example.org "mkdir -p ~/.ssh && echo '$(ssh-add -L)' >> ~/.ssh/authorized_keys"
+
+    # 4. log in: the sshoq client finds the sk-ecdsa key through SSH_AUTH_SOCK
+    sshoq username@my-server.example.org/my-secret-path
+
+The signature is made inside the Secure Enclave when the Touch ID prompt is accepted;
+neither sshoq nor anything else running as you can export or replay the key itself.
+FIDO security keys, which arrive in the agent under the same `sk-ecdsa`/`sk-ed25519`
+types, work the same way. (macOS 26 stock OpenSSH: `ssh-keygen -K` with
+`SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib` downloads the key pair to files instead;
+`-k` is unrelated - that is key revocation lists.)
+
 ### Custom config directory
 
 By default the SSHOQ client stores its configuration data (such as the `known_hosts` file and the OIDC issuer config) in `~/.ssh3`. You can override this directory with the `-config-dir` flag:

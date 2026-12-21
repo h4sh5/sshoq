@@ -115,9 +115,21 @@ func PubkeyAuthPlugin(username string, identityStr string) (auth.RequestIdentity
 	}
 
 	switch pubkey.Type() {
-	case "ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519":
+	case "ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519",
+		// Security keys: FIDO tokens and the Apple Secure Enclave (whose keys
+		// macOS installs as sk-ecdsa-sha2-nistp256 through
+		// /usr/lib/ssh-keychain.dylib). The JWT route verifies against the
+		// bare cryptographic half, which is what CryptoPublicKey returns; the
+		// security-key flags and counter are not carried by a JWT, the user-
+		// presence check being enforced by the hardware when the signature is
+		// made, just like an agent-held plain key is trusted to have been
+		// usable in the first place.
+		"sk-ecdsa-sha2-nistp256@openssh.com", "sk-ssh-ed25519@openssh.com":
 		log.Debug().Msgf("parsing %s identity", pubkey.Type())
-		cryptoPublicKey := pubkey.(ssh.CryptoPublicKey)
+		cryptoPublicKey, ok := pubkey.(ssh.CryptoPublicKey)
+		if !ok {
+			return nil, fmt.Errorf("the %s identity does not carry a usable crypto public key", pubkey.Type())
+		}
 		return &PubkeyJWTIdentityVerifier{
 			pubkey:   cryptoPublicKey.CryptoPublicKey(),
 			username: username,

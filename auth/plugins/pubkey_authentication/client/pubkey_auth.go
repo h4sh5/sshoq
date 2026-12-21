@@ -87,6 +87,12 @@ type agentSigningMethod struct {
 	agent agent.ExtendedAgent
 	key   ssh.PublicKey
 	alg   string
+	// toJWS rewrites the signature blob the agent returns into the form the
+	// JWT (JWS) format expects. Ed25519 needs none: the SSH blob is already
+	// the raw 64-byte signature. ECDSA arrives as MPI(r)||MPI(s) and RSA as a
+	// single MPI, while JWS wants fixed-width R||S and an unsigned
+	// big-endian integer, so those two are converted (see ssh_sig_to_jws.go).
+	toJWS func(blob []byte) ([]byte, error)
 }
 
 func NewAgentSigningMethod(agent agent.ExtendedAgent, key ssh.PublicKey) (*agentSigningMethod, error) {
@@ -96,11 +102,29 @@ func NewAgentSigningMethod(agent agent.ExtendedAgent, key ssh.PublicKey) (*agent
 	}
 	switch key.Type() {
 	case "ssh-rsa":
+		modulusSize, err := sshRSASignatureSize(key)
+		if err != nil {
+			return nil, err
+		}
 		ret.alg = "RS256"
+		ret.toJWS = func(blob []byte) ([]byte, error) { return sshRSASignatureToJWS(blob, modulusSize) }
 	case "ssh-ed25519":
 		ret.alg = "EdDSA"
+	case "sk-ssh-ed25519@openssh.com":
+		// Security-key ed25519 (FIDO tokens, and the Apple Secure Enclave
+		// through /usr/lib/ssh-keychain.dylib): the SSH signature blob is the
+		// raw 64-byte signature, the user-presence flags and counter live in
+		// the trailing fields a JWT does not carry. User presence is enforced
+		// by the hardware when the signature is made, which is what the JWT
+		// route trusts, exactly like it trusts the agent for plain ed25519.
+		ret.alg = "EdDSA"
+	case "ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp256@openssh.com":
+		// the Secure Enclave's key type: p-256, same ES256 treatment, with
+		// the MPI pair converted to the fixed-width JWS form
+		ret.alg = "ES256"
+		ret.toJWS = sshECDSASignatureToJWS
 	default:
-		return nil, fmt.Errorf("unsupported key type for agent signing method")
+		return nil, fmt.Errorf("unsupported key type %s for agent signing method", key.Type())
 	}
 	return ret, nil
 }
@@ -118,7 +142,10 @@ func (m *agentSigningMethod) Sign(signingString string, key interface{}) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	return signature.Blob, nil
+	if m.toJWS == nil {
+		return signature.Blob, nil
+	}
+	return m.toJWS(signature.Blob)
 }
 
 func (m *agentSigningMethod) Alg() string {
