@@ -718,6 +718,11 @@ func getConnectionMaterialFromURL(hostUrl *url.URL, sshConfig *ssh_config.Config
 		for _, defaultMethod := range ssh3.NewDefaultPrivkeyFileAuthMethods() {
 			authMethods = append(authMethods, defaultMethod)
 		}
+		// ... and, also like OpenSSH, the keys of the running SSH agent.
+		// Without this, a Secure Enclave or TPM key loaded by ssh-add was
+		// never offered unless named with -pubkey-for-agent, so a plain
+		// `sshoq user@host` fell through to the software files and stopped.
+		authMethods = appendAgentAuthMethods(authMethods, agentClient)
 	}
 
 	options, err := client_config.NewConfig(configOptions.Username(), configOptions.Hostname(), configOptions.Port(), configOptions.UrlPath(), authMethods, pluginOptionsFromConfig, configEnvVars)
@@ -725,6 +730,32 @@ func getConnectionMaterialFromURL(hostUrl *url.URL, sshConfig *ssh_config.Config
 		return nil, nil, fmt.Errorf("could not instantiate invalid options: %s", err)
 	}
 	return agentClient, options, nil
+}
+
+// appendAgentAuthMethods offers every key the agent lists as an identity, the
+// way OpenSSH does unless IdentitiesOnly. The agent keys arrive already shaped
+// as ssh.PublicKey implementors, so they go straight into AgentAuthMethod;
+// an agent that cannot be listed is a warning, not a failure, exactly like an
+// agent that is absent.
+func appendAgentAuthMethods(authMethods []interface{}, agentClient agentKeyLister) []interface{} {
+	if agentClient == nil {
+		return authMethods
+	}
+	agentKeys, err := agentClient.List()
+	if err != nil {
+		log.Warn().Msgf("could not list the SSH agent keys to use them as default identities: %s", err)
+		return authMethods
+	}
+	for _, agentKey := range agentKeys {
+		authMethods = append(authMethods, ssh3.NewAgentAuthMethod(agentKey))
+	}
+	return authMethods
+}
+
+// agentKeyLister is what appendAgentAuthMethods needs of an agent, which the
+// real agent.ExtendedAgent provides.
+type agentKeyLister interface {
+	List() ([]*agent.Key, error)
 }
 
 // cliIdentityOptionNames returns the set of option names whose value was

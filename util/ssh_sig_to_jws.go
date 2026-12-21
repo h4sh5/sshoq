@@ -1,4 +1,4 @@
-package client_pubkey_authentication
+package util
 
 import (
 	"crypto/rsa"
@@ -48,34 +48,79 @@ func mptoInt(b []byte) []byte {
 	return b
 }
 
-// sshECDSASignatureToJWS converts an SSH ECDSA signature blob, MPI(r)||MPI(s),
+// SSHECDSASignatureToJWS converts an SSH ECDSA signature blob, MPI(r)||MPI(s),
 // into the fixed-width R||S form JWS ES256 uses.
-func sshECDSASignatureToJWS(blob []byte) ([]byte, error) {
+func SSHECDSASignatureToJWS(blob []byte) ([]byte, error) {
+	jws, _, err := SSHECDSASignatureToJWSSplit(blob)
+	return jws, err
+}
+
+// SSHECDSASignatureToJWSSplit does the same but hands back whatever trailed
+// the two MPIs instead of dropping it: security-key agents put the user-
+// presence flags and the signature counter there (or, for agents that do not
+// split them out, they must be recovered to be appended to the JWS, see
+// sk_jwt.go).
+func SSHECDSASignatureToJWSSplit(blob []byte) ([]byte, []byte, error) {
 	rMPI, rest, err := readSSHMPI(blob)
 	if err != nil {
-		return nil, fmt.Errorf("reading r of the ECDSA signature: %w", err)
+		return nil, nil, fmt.Errorf("reading r of the ECDSA signature: %w", err)
 	}
 	sMPI, rest, err := readSSHMPI(rest)
 	if err != nil {
-		return nil, fmt.Errorf("reading s of the ECDSA signature: %w", err)
+		return nil, nil, fmt.Errorf("reading s of the ECDSA signature: %w", err)
 	}
 	// rest may hold the security-key trailing fields (flags byte and counter
-	// of an sk-ecdsa signature): the JWS does not carry them, user presence
-	// being enforced inside the hardware when the signature is made
+	// of an sk-ecdsa signature): the plain ES256 path drops them, the
+	// security-key path picks them back up (see sk_jwt.go)
 	const width = 32 // ES256 is P-256 only
 	r, s := mptoInt(rMPI), mptoInt(sMPI)
 	if len(r) > width || len(s) > width {
-		return nil, fmt.Errorf("ECDSA signature does not fit ES256 (r %d bytes, s %d bytes, max %d)", len(r), len(s), width)
+		return nil, nil, fmt.Errorf("ECDSA signature does not fit ES256 (r %d bytes, s %d bytes, max %d)", len(r), len(s), width)
 	}
 	jws := make([]byte, 2*width)
 	copy(jws[width-len(r):width], r)
 	copy(jws[2*width-len(s):], s)
-	return jws, nil
+	return jws, rest, nil
 }
 
-// sshRSASignatureToJWS converts an SSH RSA signature blob (a single MPI) into
+// SSHSKEd25519SignatureSplit extracts the raw 64-byte signature from the blob
+// an agent reports for an sk-ssh-ed25519 key, plus whatever trails it (the
+// flags byte and counter of a security-key signature). The SSH wire puts the
+// signature in a string, so the blob is normally its 4-byte length and the
+// 64 bytes; agents that hand over the raw bytes are accepted too.
+func SSHSKEd25519SignatureSplit(blob []byte) (sig64 []byte, rest []byte, err error) {
+	if len(blob) == 64 {
+		return blob, nil, nil
+	}
+	var w struct {
+		Signature []byte `ssh:"rest"`
+	}
+	if err := unmarshalSSHString(blob, &w.Signature); err != nil {
+		return nil, nil, fmt.Errorf("not an ed25519 signature blob (%d bytes): %w", len(blob), err)
+	}
+	if len(w.Signature) != 64 {
+		return nil, nil, fmt.Errorf("ed25519 signature is %d bytes, want 64", len(w.Signature))
+	}
+	consumed := 4 + len(w.Signature)
+	return w.Signature, blob[consumed:], nil
+}
+
+// unmarshalSSHString reads one SSH string (4-byte length plus payload).
+func unmarshalSSHString(b []byte, out *[]byte) error {
+	if len(b) < 4 {
+		return fmt.Errorf("truncated SSH string: %d bytes, need a 4-byte length", len(b))
+	}
+	length := binary.BigEndian.Uint32(b)
+	if uint64(length) > uint64(len(b)-4) {
+		return fmt.Errorf("SSH string claims %d bytes, only %d available", length, len(b)-4)
+	}
+	*out = b[4 : 4+length]
+	return nil
+}
+
+// SSHRSASignatureToJWS converts an SSH RSA signature blob (a single MPI) into
 // the unsigned big-endian integer of modulusSize bytes that JWS RS256 uses.
-func sshRSASignatureToJWS(blob []byte, modulusSize int) ([]byte, error) {
+func SSHRSASignatureToJWS(blob []byte, modulusSize int) ([]byte, error) {
 	sMPI, rest, err := readSSHMPI(blob)
 	if err != nil {
 		return nil, fmt.Errorf("reading the RSA signature: %w", err)
@@ -92,10 +137,10 @@ func sshRSASignatureToJWS(blob []byte, modulusSize int) ([]byte, error) {
 	return jws, nil
 }
 
-// sshRSASignatureSize returns the byte size of signatures made by this public
+// SSHRSASignatureSize returns the byte size of signatures made by this public
 // key, that is the modulus size. It accepts anything carrying the crypto
 // public key, which covers ssh-rsa as well as sk- variants.
-func sshRSASignatureSize(key ssh.PublicKey) (int, error) {
+func SSHRSASignatureSize(key ssh.PublicKey) (int, error) {
 	cryptoKey, ok := key.(ssh.CryptoPublicKey)
 	if !ok {
 		return 0, fmt.Errorf("cannot obtain the crypto public key from a %s key", key.Type())

@@ -299,7 +299,8 @@ understands the keys the agent then advertises (`sk-ecdsa`, `sk-ed25519`,
 `ecdsa-sha2-nistp256` and `ssh-rsa`).
 
 Use an **ECDSA P-256** or **RSA** key: the login tokens are JWTs, and the SSHOQ
-authentication protocol signs them with `ES256` or `RS256` - EC P-384/P-521 keys are
+authentication protocol signs them with `ES256` or `RS256` (security keys with
+the `sk-ES256`/`sk-EdDSA` variants noted below) - EC P-384/P-521 keys are
 refused at login rather than silently downgraded.
 
 **macOS - Secure Enclave.** macOS builds SSH keys in the Secure Enclave through
@@ -323,6 +324,19 @@ FIDO security keys, which arrive in the agent under the same `sk-ecdsa`/`sk-ed25
 types, work the same way. (macOS 26 stock OpenSSH: `ssh-keygen -K` with
 `SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib` downloads the key pair to files instead -
 and note `-k`, lowercase, is unrelated: that is key revocation lists.)
+
+A word on the wire format, because it bites on upgrades: a security key does not
+sign the login token itself. Like OpenSSH, the chip signs a block that bundles the
+token with the key's application string (`ssh:`) plus its user-presence flags and
+signature counter, and those five bytes come back from the agent next to the
+signature. sshoq carries them inside the signature field, under its own JWT
+algorithms `sk-ES256` and `sk-EdDSA`, so the server can rebuild the block the chip
+actually signed - a plain-`ES256` check of the same bytes always fails
+(`token signature is invalid: crypto/ecdsa: verification error` in the server log,
+against the *correct* key). Both client and server must therefore know these
+algorithms: update both sides before testing an `sk-*` identity, and note that
+`sk-*` identities only accept the security-key algs and plain identities only the
+plain ones, so a token cannot negotiate its way onto the wrong kind of key.
 
 **Linux - TPM 2.0.** With [tpm2-pkcs11](https://github.com/tpm2-software/tpm2-pkcs11)
 the TPM speaks PKCS#11, and `ssh-add -s` puts a token's keys into the agent:

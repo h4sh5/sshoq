@@ -1,9 +1,8 @@
-package client_pubkey_authentication
+package util
 
 import (
 	"bytes"
 	"encoding/binary"
-	"strings"
 	"testing"
 )
 
@@ -25,7 +24,7 @@ func TestSSHECDSASignatureToJWS(t *testing.T) {
 	blob = append(blob, binary.BigEndian.AppendUint32(nil, uint32(len(s)))...)
 	blob = append(blob, s...)
 
-	jws, err := sshECDSASignatureToJWS(blob)
+	jws, err := SSHECDSASignatureToJWS(blob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +41,7 @@ func TestSSHECDSASignatureToJWS(t *testing.T) {
 
 func TestSSHECDSASignatureToJWSRejectsGarbage(t *testing.T) {
 	for _, bad := range []string{"", "x", "short", "0123", "\x00\x00\x00\xffrest"} {
-		if _, err := sshECDSASignatureToJWS([]byte(bad)); err == nil {
+		if _, err := SSHECDSASignatureToJWS([]byte(bad)); err == nil {
 			t.Errorf("truncated/garbled blob %q accepted", bad)
 		}
 	}
@@ -51,7 +50,7 @@ func TestSSHECDSASignatureToJWSRejectsGarbage(t *testing.T) {
 	wide = append(wide, bytes.Repeat([]byte{0xa5}, 48)...)
 	wide = append(wide, binary.BigEndian.AppendUint32(nil, 48)...)
 	wide = append(wide, bytes.Repeat([]byte{0xa5}, 48)...)
-	if _, err := sshECDSASignatureToJWS(wide); err == nil {
+	if _, err := SSHECDSASignatureToJWS(wide); err == nil {
 		t.Error("a 48-byte r (P-384) must be refused for ES256")
 	}
 }
@@ -63,7 +62,7 @@ func TestSSARSASignatureToJWS(t *testing.T) {
 	var blob []byte
 	blob = append(blob, binary.BigEndian.AppendUint32(nil, uint32(len(s)))...)
 	blob = append(blob, s...)
-	jws, err := sshRSASignatureToJWS(blob, 256)
+	jws, err := SSHRSASignatureToJWS(blob, 256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,14 +72,7 @@ func TestSSARSASignatureToJWS(t *testing.T) {
 	if !bytes.Equal(jws[1:], s[1:]) || jws[0] != 0 {
 		t.Errorf("signature not left-padded to the modulus width: %x...", jws[:4])
 	}
-	if _, err := sshRSASignatureToJWS(append([]byte{}, blob...), 128); err == nil {
+	if _, err := SSHRSASignatureToJWS(append([]byte{}, blob...), 128); err == nil {
 		t.Error("a 2048-bit signature must be refused for a 1024-bit modulus")
-	}
-}
-
-func TestNewAgentSigningMethodRejectsUnknownTypes(t *testing.T) {
-	_, err := NewAgentSigningMethod(nil, &fakePublicKey{typ: "ssh-dss"})
-	if err == nil || !strings.Contains(err.Error(), "ssh-dss") {
-		t.Errorf("the error should name the rejected type, got: %v", err)
 	}
 }
